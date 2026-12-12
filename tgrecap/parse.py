@@ -1,34 +1,12 @@
 #!/usr/bin/env python3
 """
-tg_parse.py: выгружает максимум своих данных из Telegram в SQLite (tg.db) для итогов.
-Медиафайлы не качает, только метаданные. Каждое сообщение хранится целиком в raw
-(сжатый JSON), так что любое поле можно достать потом без перекачки.
+Выгрузка своих данных Telegram в SQLite. Медиафайлы не качает, только метаданные;
+каждое сообщение хранится целиком в raw (сжатый JSON), так что любое поле можно достать
+потом без перекачки.
 
-Запуск (рядом с tg_wrapped.session, логиниться заново не надо):
-  pip install telethon
-  python tg_parse.py
-Прервался или упал — та же команда продолжит с места остановки.
-
-Фазы (по порядку, от дешёвого и важного к долгому):
-  account   профиль, контакты, дни рождения, сеансы, папки, стикеры, гифки, звёзды, подарки, сторис
-  dialogs   список всех чатов (включая архив)
-  info      по группам и каналам: дата твоего вступления, роль, обсуждение канала, описание
-  private   личка, боты, «Избранное» — целиком (звонки приходят тут же как служебные сообщения)
-  mine      все твои сообщения во всех группах за всё время + твои комментарии в обсуждениях каналов
-  users     полные профили собеседников из лички: био, число общих чатов, день рождения
-  recent    вся переписка групп и посты каналов за последние --recent-days дней
-  deep      группы — глубже, до даты твоего вступления; каналы — до --channel-years лет назад
-  threads   ветки комментариев, где ты писал (до --thread-cap сообщений на ветку)
-  reactions полные списки, кто ставил реакции на твои сообщения
-  resolve   имена пользователей, которые встретились, но ещё не сохранены
-
-Флаги:
-  --only private,mine   запустить только эти фазы
-  --workers 3           сколько чатов качать параллельно
-  --wait 1              пауза между запросами в обычном режиме, сек (в takeout — 0)
-  --no-takeout          не пытаться включить режим экспорта
-  --recent-days 365  --channel-years 5  --thread-cap 3000
-  --db tg.db  --session tg_wrapped  --log tg_parse.log
+Первый запуск качает всё по фазам (от дешёвого и важного к долгому), повторный — только
+новое: новые сообщения сверху, новые чаты, свежие комментарии и реакции. Прерванная
+выгрузка продолжается с места остановки.
 """
 import argparse
 import asyncio
@@ -47,10 +25,14 @@ try:
 except ImportError:
     sys.exit("Нужен telethon: pip install telethon")
 
+from . import paths
+
 log = logging.getLogger("tg")
 UTC = dt.timezone.utc
-ALL_PHASES = ["account", "dialogs", "info", "private", "mine", "users",
-              "recent", "deep", "threads", "reactions", "resolve"]
+ALL_PHASES = ["account", "dialogs", "update", "info", "private", "mine", "users", "comments",
+              "recent", "deep", "threads", "refresh", "reactions", "resolve"]
+QUICK_PHASES = ["account", "dialogs", "update", "info", "private", "mine", "users", "comments",
+                "refresh", "reactions", "resolve"]
 SKIP_ERRORS = tuple(getattr(errors, n) for n in (
     "ChannelPrivateError", "ChatAdminRequiredError", "UserNotParticipantError",
     "ChannelInvalidError", "PeerIdInvalidError", "ChatIdInvalidError", "MsgIdInvalidError",
@@ -705,12 +687,7 @@ async def ph_mine(ctx):
     for d, _ in chats_of(ctx, "group"):
         jobs.append((f"mine:{d.id}", (lambda d=d: ctx.history(
             f"mine:{d.id}", d.entity, f"{d.name} (твои)", from_me=True))))
-    for cid, title in linked_discussions(ctx).items():
-        async def fn(cid=cid, title=title):
-            ent = await ctx.entity(cid)
-            await ctx.history(f"mine:{cid}", ent, f"комменты «{title}»", from_me=True)
-        jobs.append((f"mine:{cid}", fn))
-    await ctx.pool(jobs, "Твои сообщения в группах и комментарии")
+    await ctx.pool(jobs, "Твои сообщения в группах")
 
 
 async def ph_users(ctx):
@@ -863,41 +840,202 @@ async def ph_resolve(ctx):
     log.info("  найдено %d из %d", len(inputs), len(ids))
 
 
-PHASES = {"account": ph_account, "dialogs": ph_dialogs, "info": ph_info, "private": ph_private,
-          "mine": ph_mine, "users": ph_users, "recent": ph_recent, "deep": ph_deep,
-          "threads": ph_threads, "reactions": ph_reactions, "resolve": ph_resolve}
+def today():
+    return dt.date.today().isoformat()
 
 
-# ---------------------------------------------------------------- main
+async def ph_update(ctx):
+    """Новые сообщения в чатах, история которых уже выгружалась: сверху вниз до того, что есть."""
+    jobs = []
+    for d, kind in ctx.dialogs:
+        if kind not in ("private", "bot", "saved", "group", "channel"):
+            continue
+        _, cnt, done = ctx.db.task(f"hist:{d.id}")
+        if not (cnt or done):
+            continue  # чат ещё не выгружался — им займутся обычные фазы
+        top = ctx.db.x("SELECT MAX(id) FROM messages WHERE chat_id=?", (d.id,)).fetchone()[0] or 0
+        last = getattr(getattr(d, "message", None), "id", 0) or 0
+        if last <= top:
+            continue
+        key = f"upd:{d.id}:{last}"
+
+        async def fn(d=d, top=top, key=key):
+            use_tk = ctx.tk is not None
+            src = ctx.tk if use_tk else ctx.client
+            batch, n = [], 0
+            # от старых к новым: если оборвётся, в базе не будет дыры
+            async for m in src.iter_messages(d.entity, min_id=top, reverse=True,
+                                             wait_time=0 if use_tk else ctx.args.wait):
+                batch.append(m)
+                if len(batch) >= 200:
+                    n += ctx.db.save_messages(batch)
+                    ctx.db.commit()
+                    batch = []
+            n += ctx.db.save_messages(batch)
+            ctx.db.task_set(key, done=1, count=n)
+            ctx.db.commit(force=True)
+            if n:
+                log.info("  %s: +%d", d.name, n)
+        jobs.append((key, fn))
+    await ctx.pool(jobs, "Новые сообщения")
+
+
+def channel_discussions(ctx):
+    """[(диалог канала, id обсуждения)] для каналов, обсуждение которых не открыто как чат."""
+    in_dialogs = {d.id for d, _ in ctx.dialogs}
+    by_id = {d.id: d for d, k in ctx.dialogs if k == "channel"}
+    out = []
+    for cid, linked in ctx.db.x("SELECT id, linked_chat_id FROM chats WHERE kind='channel' "
+                                "AND in_dialogs=1 AND linked_chat_id IS NOT NULL"):
+        if cid in by_id and linked not in in_dialogs:
+            out.append((by_id[cid], linked))
+    return out
+
+
+async def ph_comments(ctx):
+    """Твои комментарии под постами. Сначала поиск в чате обсуждения; если Telegram его не
+    пускает (закрытое обсуждение), — проход по веткам под последними постами канала."""
+    jobs = []
+    for d, linked in channel_discussions(ctx):
+        key = f"comments:{linked}:{today()}"
+
+        async def fn(d=d, linked=linked, key=key):
+            found, how = 0, "поиск"
+            try:
+                ent = await ctx.entity(linked)
+                batch = []
+                async for m in ctx.client.iter_messages(ent, from_user="me", wait_time=ctx.args.wait):
+                    batch.append(m)
+                    if len(batch) >= 100:
+                        found += ctx.db.save_messages(batch)
+                        ctx.db.commit()
+                        batch = []
+                found += ctx.db.save_messages(batch)
+            except (errors.RPCError, ValueError) as e:
+                how = f"ветки (поиск: {type(e).__name__})"
+                found = await comments_by_threads(ctx, d)
+            ctx.db.task_set(key, done=1, count=found)
+            ctx.db.commit(force=True)
+            if found:
+                log.info("  комментарии в «%s»: %d, способ: %s", d.name, found, how)
+        jobs.append((key, fn))
+    await ctx.pool(jobs, "Комментарии под постами")
+
+
+async def comments_by_threads(ctx, d):
+    posts = []
+    async for m in ctx.client.iter_messages(d.entity, wait_time=ctx.args.wait):
+        if m.replies and m.replies.replies:
+            posts.append(m.id)
+            if len(posts) >= ctx.args.comment_posts:
+                break
+    found = 0
+    for pid in posts:
+        key = f"replies:{d.id}:{pid}"
+        if ctx.db.task(key)[2]:
+            continue
+        mine, seen = [], 0
+        try:
+            async for m in ctx.client.iter_messages(d.entity, reply_to=pid, wait_time=ctx.args.wait):
+                seen += 1
+                if m.out:
+                    mine.append(m)
+                if seen >= ctx.args.thread_cap:
+                    break
+        except SKIP_ERRORS as e:
+            ctx.db.task_set(key, done=-1, error=type(e).__name__)
+            continue
+        found += ctx.db.save_messages(mine)
+        ctx.db.task_set(key, done=1, count=len(mine))
+        ctx.db.commit()
+    return found
+
+
+def apply_reactions(db, cid, mid, rx):
+    """Обновить реакции сообщения по свежим данным Telegram."""
+    results = (rx.results if rx else None) or []
+    total = sum(x.count for x in results)
+    mine = sorted((x for x in results if x.chosen_order is not None), key=lambda x: x.chosen_order)
+    old = db.x("SELECT react_total FROM messages WHERE chat_id=? AND id=?", (cid, mid)).fetchone()
+    if old is None:
+        return
+    db.x("DELETE FROM reaction_counts WHERE chat_id=? AND msg_id=?", (cid, mid))
+    db.c.executemany("INSERT OR REPLACE INTO reaction_counts VALUES(?,?,?,?,?)",
+                     [(cid, mid, reaction_label(x.reaction), x.count, x.chosen_order) for x in results])
+    db.c.executemany("INSERT INTO reactions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                     [(cid, mid, peer_id(x.peer_id), reaction_label(x.reaction), iso(x.date),
+                       int(bool(x.big)), int(bool(x.my)), "recent")
+                      for x in ((rx.recent_reactions if rx else None) or [])])
+    changed = total != (old[0] or 0)
+    db.x("""UPDATE messages SET react_total=?, react_can_list=?, my_reactions=?,
+            react_full_done=CASE WHEN ? THEN 0 ELSE react_full_done END WHERE chat_id=? AND id=?""",
+         (total, int(bool(rx and rx.can_see_list)),
+          " ".join(reaction_label(x.reaction) for x in mine) or None, int(changed), cid, mid))
+
+
+async def ph_refresh(ctx):
+    """Реакции на твои сообщения меняются и после выгрузки — обновляем свежие пачками по 100."""
+    if not ctx.db.x("SELECT 1 FROM meta WHERE key='synced_once'").fetchone():
+        return  # первый проход: реакции и так только что скачаны
+    since = (dt.datetime.now(UTC) - dt.timedelta(days=ctx.args.refresh_days)).isoformat()
+    by_chat = {}
+    for cid, mid in ctx.db.x("SELECT chat_id, id FROM messages WHERE out=1 AND action IS NULL "
+                             "AND date>=? ORDER BY chat_id, id", (since,)):
+        by_chat.setdefault(cid, []).append(mid)
+    jobs = []
+    for cid, mids in by_chat.items():
+        key = f"refresh:{cid}:{today()}"
+
+        async def fn(cid=cid, mids=mids, key=key):
+            ent = await ctx.entity(cid)
+            for k in range(0, len(mids), 100):
+                res = await ctx.client(functions.messages.GetMessagesReactionsRequest(
+                    peer=ent, id=mids[k:k + 100]))
+                for u in getattr(res, "updates", []):
+                    if isinstance(u, T.UpdateMessageReactions):
+                        apply_reactions(ctx.db, cid, u.msg_id, u.reactions)
+                ctx.db.commit()
+                await asyncio.sleep(ctx.args.wait)
+            ctx.db.task_set(key, done=1)
+        jobs.append((key, fn))
+    await ctx.pool(jobs, f"Свежие реакции за {ctx.args.refresh_days} дн.")
+
+
+PHASES = {"account": ph_account, "dialogs": ph_dialogs, "update": ph_update, "info": ph_info,
+          "private": ph_private, "mine": ph_mine, "users": ph_users, "comments": ph_comments,
+          "recent": ph_recent, "deep": ph_deep, "threads": ph_threads, "refresh": ph_refresh,
+          "reactions": ph_reactions, "resolve": ph_resolve}
+
+
+# ---------------------------------------------------------------- запуск
 
 def summary(db):
-    out = []
-    for t in ("messages", "users", "chats", "reactions", "reaction_counts", "stories"):
-        out.append(f"{t} {db.x(f'SELECT COUNT(*) FROM {t}').fetchone()[0]}")
-    mine = db.x("SELECT COUNT(*) FROM messages WHERE out=1").fetchone()[0]
+    n = lambda sql: db.x(sql).fetchone()[0] or 0
     done, failed, open_ = db.x("""SELECT SUM(done=1), SUM(done=-1 OR error IS NOT NULL),
                                   SUM(done=0) FROM tasks""").fetchone()
-    return (" | ".join(out) + f" | твоих сообщений {mine}"
-            + f"\nзадачи: готово {done or 0}, с ошибками/пропуском {failed or 0}, не доделано {open_ or 0}")
+    return (f"сообщений {n('SELECT COUNT(*) FROM messages')} (твоих {n('SELECT COUNT(*) FROM messages WHERE out=1')}), "
+            f"чатов {n('SELECT COUNT(*) FROM chats')}, людей {n('SELECT COUNT(*) FROM users')}, "
+            f"реакций {n('SELECT COUNT(*) FROM reaction_counts')}\n"
+            f"задачи: готово {done or 0}, пропущено или с ошибкой {failed or 0}, не доделано {open_ or 0}")
+
+
+def make_client(session):
+    api_id, api_hash = paths.api_credentials()
+    return TelegramClient(session, api_id, api_hash, flood_sleep_threshold=24 * 3600,
+                          connection_retries=None, retry_delay=10, request_retries=10,
+                          auto_reconnect=True, device_model="tg-recap", app_version="tg-recap")
 
 
 async def amain(args):
     db = DB(args.db)
-    api_id = os.environ.get("TG_API_ID") or input("api_id: ").strip()
-    api_hash = os.environ.get("TG_API_HASH") or input("api_hash: ").strip()
-    client = TelegramClient(args.session, int(api_id), api_hash,
-                            flood_sleep_threshold=24 * 3600, connection_retries=None,
-                            retry_delay=10, request_retries=10, auto_reconnect=True)
+    client = make_client(args.session)
     await client.start()
     me = await client.get_me()
-    log.info("Вошёл как %s. База: %s", utils.get_display_name(me), os.path.abspath(args.db))
+    log.info("Вошёл как %s.", utils.get_display_name(me))
     db.x("INSERT OR REPLACE INTO meta VALUES('me_id', ?)", (str(me.id),))
     db.x("INSERT OR REPLACE INTO meta VALUES('last_run', ?)", (now(),))
     ctx = Ctx(args, client, db, me)
-    phases = args.only.split(",") if args.only else ALL_PHASES
-    unknown = [p for p in phases if p not in PHASES]
-    if unknown:
-        sys.exit(f"Неизвестные фазы: {unknown}. Есть: {', '.join(ALL_PHASES)}")
+    phases = list(args.phases)
     if "dialogs" not in phases and any(p not in ("account", "resolve") for p in phases):
         phases = ["dialogs"] + phases  # остальным фазам нужен список чатов
     try:
@@ -912,7 +1050,8 @@ async def amain(args):
             except Exception as e:
                 log.exception("фаза %s упала: %s, иду дальше", p, e)
             db.commit(force=True)
-        if phases == ALL_PHASES and not db.x("SELECT 1 FROM tasks WHERE done=0").fetchone():
+        db.x("INSERT OR REPLACE INTO meta VALUES('synced_once', ?)", (now(),))
+        if not db.x("SELECT 1 FROM tasks WHERE done=0 AND key LIKE 'hist:%'").fetchone():
             await ctx.finish_takeout()
     finally:
         db.commit(force=True)
@@ -920,46 +1059,44 @@ async def amain(args):
             await client.disconnect()
         except Exception:
             pass
-    log.info("Готово за %s.\n%s", fmt_dur(time.monotonic() - ctx.t0), summary(db))
+    log.info("Выгрузка заняла %s. %s", fmt_dur(time.monotonic() - ctx.t0), summary(db))
 
 
-def main():
-    p = argparse.ArgumentParser(description="Выгрузка своих данных Telegram в SQLite")
-    p.add_argument("--db", default="tg.db")
-    p.add_argument("--session", default="tg_wrapped")
-    p.add_argument("--log", default="tg_parse.log")
-    p.add_argument("--only", default="")
-    p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--wait", type=float, default=1.0)
-    p.add_argument("--no-takeout", action="store_true")
-    p.add_argument("--recent-days", type=int, default=365)
-    p.add_argument("--channel-years", type=int, default=5)
-    p.add_argument("--thread-cap", type=int, default=3000)
-    p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args()
-
+def setup_logging(log_path, verbose=False):
     try:
         sys.stdout.reconfigure(errors="replace")
     except AttributeError:
         pass
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-    fh = logging.FileHandler(args.log, encoding="utf-8")
-    fh.setFormatter(fmt)
+    fmt = logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S")
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     root = logging.getLogger()
     for h in list(root.handlers):
         root.removeHandler(h)
-    root.setLevel(logging.DEBUG if args.verbose else logging.INFO)
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.addHandler(fh)
     root.addHandler(sh)
     logging.getLogger("telethon").setLevel(logging.WARNING)
 
+
+def run_sync(args):
+    """Выгрузка. Ctrl+C останавливает её, всё скачанное остаётся в базе. True — дошла до конца."""
     try:
         asyncio.run(amain(args))
+        return True
     except KeyboardInterrupt:
-        print("\nОстановлено. Всё скачанное в базе; запусти ту же команду, чтобы продолжить.")
+        print("\nВыгрузка остановлена. Всё скачанное сохранено, в следующий раз продолжу с этого места.")
+        return False
 
 
-if __name__ == "__main__":
-    main()
+async def _logout(session):
+    client = make_client(session)
+    await client.connect()
+    if await client.is_user_authorized():
+        await client.log_out()
+
+
+def logout(session):
+    asyncio.run(_logout(session))

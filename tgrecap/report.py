@@ -1,11 +1,6 @@
-#!/usr/bin/env python3
 """
-tg_report.py: красивые итоги по базе tg_parse.py. Собирает один HTML-файл, который
-открывается в браузере без сервера. Всё считается локально, данные никуда не уходят.
-
-  python tg_report.py                 # tg.db -> wrapped.html, все годы + «всё время»
-  python tg_report.py --tz 3          # часовой пояс для часов и дней (по умолчанию МСК)
-  python tg_report.py --db tg.db --out wrapped.html
+Итоги по базе выгрузки: считает статистику за каждый год и за всё время и собирает один
+HTML-файл, который открывается в браузере без сервера. Всё считается локально.
 """
 import argparse
 import asyncio
@@ -1096,9 +1091,10 @@ async def download_media(stickers, people, args, customs=()):
                                           for e in ("webp", "tgs", "webm", "none"))]
     if not todo and not faces and not cust:
         return
-    api_id = os.environ.get("TG_API_ID") or input("api_id: ").strip()
-    api_hash = os.environ.get("TG_API_HASH") or input("api_hash: ").strip()
-    client = TelegramClient(args.session, int(api_id), api_hash, flood_sleep_threshold=600)
+    from .paths import api_credentials
+    api_id, api_hash = api_credentials()
+    client = TelegramClient(args.session, api_id, api_hash, flood_sleep_threshold=600,
+                            device_model="tg-recap", app_version="tg-recap")
     await client.start()
     ok = 0
     try:
@@ -1173,22 +1169,9 @@ def embed_stickers(need, folder):
     return files
 
 
-def main():
-    p = argparse.ArgumentParser(description="Итоги из tg.db в один HTML")
-    p.add_argument("--db", default="tg.db")
-    p.add_argument("--out", default="wrapped.html")
-    p.add_argument("--tz", type=float, default=3)
-    p.add_argument("--top", type=int, default=15)
-    p.add_argument("--media", "--stickers", dest="media", action="store_true",
-                   help="докачать стикеры и аватарки из Telegram (нужна сессия tg_parse)")
-    p.add_argument("--stickers-dir", default="stickers")
-    p.add_argument("--avatars-dir", default="avatars")
-    p.add_argument("--custom-dir", default="custom_emoji")
-    p.add_argument("--with-bots", action="store_true", help="учитывать переписку с ботами")
-    p.add_argument("--with-saved", action="store_true", help="учитывать «Избранное»")
-    p.add_argument("--session", default="tg_wrapped")
-    args = p.parse_args()
-
+def build(args):
+    """Считает отчёт и пишет args.out. args: db, out, tz, top, media, stickers_dir, avatars_dir,
+    custom_dir, session, with_bots, with_saved."""
     R = Report(args.db, args.tz, args.top, args.with_bots, args.with_saved)
     periods = {}
     for y in reversed(R.years()):
@@ -1201,7 +1184,7 @@ def main():
     if d:
         periods["all"] = d
     if not periods:
-        sys.exit("В базе нет твоих сообщений.")
+        raise SystemExit("В базе пока нет твоих сообщений — сначала нужна выгрузка.")
     need = {}
     for d in periods.values():
         for st in d["stickers"] + d["stickers_in"]:
@@ -1209,20 +1192,17 @@ def main():
                 need.setdefault(st["doc"], st)
     people = {R.me} | collect_ids(periods)
     customs = collect_custom(periods)
-    if args.media:
-        asyncio.run(download_media(list(need.values()), people, args, customs))
+    if args.media and os.path.exists(args.session + ".session"):
+        try:
+            asyncio.run(download_media(list(need.values()), people, args, customs))
+        except (Exception, EOFError) as e:  # без стикеров и аватарок отчёт всё равно нужен
+            print(f"Стикеры и аватарки не докачались ({type(e).__name__}: {e}), собираю отчёт без них.")
     files = embed_stickers(need, args.stickers_dir)
     avatars = embed_avatars(people, args.avatars_dir)
     custom = embed_custom(customs, args.custom_dir)
-    if not args.media and not avatars:
-        print("Подсказка: запусти с --media, чтобы на странице были настоящие стикеры и аватарки.")
     data = dict(periods=periods, order=list(periods), me_id=R.me, me_name=R.me_name, tz=args.tz,
                 sticker_files=files, avatars=avatars, custom=custom, generated=dt.datetime.now().strftime("%d.%m.%Y %H:%M"))
     blob = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(TEMPLATE.replace("__DATA__", blob))
-    print(f"Готово: {args.out} — открой в браузере.")
-
-
-if __name__ == "__main__":
-    main()
+    return args.out
