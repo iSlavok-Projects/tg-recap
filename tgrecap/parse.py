@@ -1064,7 +1064,7 @@ async def amain(args):
 
 def setup_logging(log_path, verbose=False):
     try:
-        sys.stdout.reconfigure(errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except AttributeError:
         pass
     fmt = logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S")

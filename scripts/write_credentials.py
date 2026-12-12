@@ -1,6 +1,9 @@
 """Вшивает ключи Telegram API в сборку из переменных окружения (секреты GitHub Actions).
 Файл tgrecap/_credentials.py в git не попадает. Без секретов программа спросит ключи сама."""
 import os
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # консоль Windows-раннера — cp1252
 
 api_id, api_hash = os.environ.get("TG_API_ID", "").strip(), os.environ.get("TG_API_HASH", "").strip()
 if api_id and api_hash:

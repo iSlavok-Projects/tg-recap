@@ -85,6 +85,10 @@ def logout():
 
 
 def main(argv=None):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
     p = argparse.ArgumentParser(prog="tg-recap", description=BANNER)
     p.add_argument("command", nargs="?", choices=["run", "quick", "report", "logout"],
                    help="run — выгрузить всё и собрать отчёт, quick — быстрая выгрузка и отчёт, "
@@ -110,10 +114,6 @@ def main(argv=None):
     p.add_argument("--version", action="version", version=__version__)
     args = p.parse_args(argv)
 
-    try:
-        sys.stdout.reconfigure(errors="replace")
-    except AttributeError:
-        pass
     ddir = paths.set_data_dir(args.data_dir)
     print(BANNER)
     print(f"Данные хранятся тут: {ddir}")
