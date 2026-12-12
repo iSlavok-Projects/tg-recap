@@ -38,6 +38,7 @@ class Report:
     def __init__(self, db, tz, top, with_bots=False, with_saved=False):
         self.c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         self.tz = dt.timezone(dt.timedelta(hours=tz))
+        self.tz_min = int(round(tz * 60))
         self.top = top
         row = self.c.execute("SELECT value FROM meta WHERE key='me_id'").fetchone()
         if not row:
@@ -127,6 +128,80 @@ class Report:
         a = dt.datetime(year, 1, 1, tzinfo=self.tz).astimezone(dt.timezone.utc).isoformat()
         b = dt.datetime(year + 1, 1, 1, tzinfo=self.tz).astimezone(dt.timezone.utc).isoformat()
         return a, b
+
+    def daily(self):
+        """По дням (в поясе отчёта): [отправлено, получено в личке, минут звонков, реакций тебе]
+        и разбивка дня по чатам — для календаря активности."""
+        shift = f"{'+' if self.tz_min >= 0 else '-'}{abs(self.tz_min)} minutes"
+        days = collections.defaultdict(lambda: [0, 0, 0, 0])
+        per = collections.defaultdict(dict)
+        day = "substr(datetime(date, ?), 1, 10)"
+        for d, cid, n in self.c.execute(
+                f"SELECT {day}, chat_id, COUNT(*) FROM messages WHERE out=1 AND action IS NULL "
+                f"AND chat_id NOT IN (SELECT id FROM skip) GROUP BY 1, 2", (shift,)):
+            if d:
+                days[d][0] += n
+                per[d].setdefault(cid, [0, 0, 0, 0])[0] += n
+        for d, cid, n in self.c.execute(
+                f"SELECT {day}, chat_id, COUNT(*) FROM messages WHERE out=0 AND action IS NULL "
+                f"AND chat_id IN (SELECT id FROM chats WHERE kind='private') GROUP BY 1, 2", (shift,)):
+            if d:
+                days[d][1] += n
+                per[d].setdefault(cid, [0, 0, 0, 0])[1] += n
+        for d, cid, ad in self.c.execute(
+                f"SELECT {day}, chat_id, action_data FROM messages WHERE action='PhoneCall'", (shift,)):
+            try:
+                sec = json.loads(ad or "{}").get("duration") or 0
+            except json.JSONDecodeError:
+                sec = 0
+            if d and sec:
+                days[d][2] += sec
+                per[d].setdefault(cid, [0, 0, 0, 0])[3] += sec
+        for d, cid, n in self.c.execute(
+                """SELECT substr(datetime(m.date, ?), 1, 10), m.chat_id, SUM(rc.count) FROM reaction_counts rc
+                   JOIN messages m ON m.chat_id=rc.chat_id AND m.id=rc.msg_id
+                   WHERE m.out=1 AND m.chat_id NOT IN (SELECT id FROM skip) GROUP BY 1, 2""", (shift,)):
+            if d and n:
+                days[d][3] += n
+                per[d].setdefault(cid, [0, 0, 0, 0])[2] += n
+        index, chats = {}, []
+
+        def ix(pid):
+            if pid not in index:
+                index[pid] = len(chats)
+                chats.append([pid, "ты сам" if pid == self.me else self.name(pid)])
+            return index[pid]
+
+        # по каждому дню — все чаты: [индекс, отправлено, получено, реакций тебе, секунд звонков]
+        by_day = {d: [[ix(cid), *v] for cid, v in sorted(cs.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))]
+                  for d, cs in per.items()}
+        # кто ставил реакции на твои сообщения этого дня: [индекс человека, всего,
+        # [[индекс чата, сколько], ...], [[реакция, сколько], ...]] + сколько без известного автора
+        who = collections.defaultdict(lambda: collections.defaultdict(
+            lambda: [0, collections.Counter(), collections.Counter()]))
+        for d, pid, cid, emo, n in self.c.execute(
+                """SELECT substr(datetime(m.date, ?), 1, 10), r.peer_id, r.chat_id, r.reaction, COUNT(*)
+                   FROM reactions r JOIN messages m ON m.chat_id=r.chat_id AND m.id=r.msg_id
+                   WHERE m.out=1 AND m.chat_id NOT IN (SELECT id FROM skip)
+                   AND r.peer_id IS NOT NULL AND r.peer_id NOT IN (SELECT id FROM bots)
+                   GROUP BY 1, 2, 3, 4""", (shift,)):
+            if not d:
+                continue
+            e = who[d][pid]
+            e[0] += n
+            e[1][cid] += n
+            e[2]["⭐" if emo == "paid" else emo] += n
+        rx_by_day, rx_unknown = {}, {}
+        for d, people in who.items():
+            rx_by_day[d] = [[ix(pid), e[0], [[ix(c), k] for c, k in e[1].most_common()], e[2].most_common(5)]
+                            for pid, e in sorted(people.items(), key=lambda kv: -kv[1][0])]
+        for d, v in days.items():
+            known = sum(r[1] for r in rx_by_day.get(d, []))
+            if v[3] > known:
+                rx_unknown[d] = v[3] - known
+        for v in days.values():
+            v[2] = round(v[2] / 60)
+        return dict(days=dict(days), chats=chats, per=by_day, rx=rx_by_day, rx_unknown=rx_unknown)
 
     def years(self):
         ys = sorted({self.local(d).year for (d,) in self.c.execute(
@@ -521,6 +596,43 @@ button{font:inherit; color:inherit}
 .card .d{color:var(--muted); font-size:14px; margin:4px 0 16px}
 .empty{color:var(--muted); font-size:15px; padding:8px 0}
 
+/* календарь активности */
+.cal{--cs:15px; --cal:#2f45e8}
+.cal .seg{display:inline-flex; margin-bottom:14px; flex-wrap:wrap}
+.cal-sum{display:flex; flex-wrap:wrap; gap:10px 28px; margin:2px 0 16px}
+.cal-sum div{min-width:0}
+.cal-sum b{display:block; font:800 22px/1.1 var(--display); letter-spacing:-.01em; font-variant-numeric:tabular-nums}
+.cal-sum span{color:var(--muted); font-size:13px}
+.cal-wrap{overflow-x:auto; padding:2px 2px 8px; scrollbar-width:thin}
+.cal-year{display:grid; grid-template-columns:auto auto; justify-content:start; gap:4px 8px; margin-bottom:16px}
+.cal-ylab{grid-column:1 / -1; font-weight:600; font-size:14px}
+.cal-months{position:relative; height:16px; font-size:11px; color:var(--muted)}
+.cal-months span{position:absolute; top:0; white-space:nowrap}
+.cal-wd{display:grid; grid-template-rows:repeat(7, var(--cs)); gap:3px; font-size:10px; color:var(--muted); line-height:var(--cs); margin-top:20px}
+.cal-grid{display:grid; grid-template-rows:repeat(7, var(--cs)); grid-auto-flow:column; grid-auto-columns:var(--cs); gap:3px; margin-top:4px}
+.cal-grid i{display:block; border-radius:3px; background:var(--track); cursor:pointer}
+.cal-grid i.l1{background:color-mix(in srgb, var(--cal) 28%, var(--track))}
+.cal-grid i.l2{background:color-mix(in srgb, var(--cal) 52%, var(--track))}
+.cal-grid i.l3{background:color-mix(in srgb, var(--cal) 76%, var(--track))}
+.cal-grid i.l4{background:var(--cal)}
+.cal-grid i.pad{visibility:hidden}
+.cal-grid i.fut{opacity:.3; cursor:default}
+.cal-grid i.sel{outline:2px solid var(--ink); outline-offset:1px}
+.cal-grid i:hover{outline:1px solid var(--muted)}
+.cal-legend{display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted)}
+.cal-legend i{width:12px; height:12px; border-radius:3px; display:block}
+.cal-foot{display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-top:4px}
+.cal-top{margin-top:14px}
+.cal-top button{border:0; cursor:pointer; font:inherit; font-size:14px}
+.cal-top button[aria-pressed=true]{background:var(--ink); color:var(--paper)}
+.cal-tip{position:fixed; z-index:30; background:var(--ink); color:var(--paper); font-size:13px; padding:6px 10px; border-radius:8px;
+  pointer-events:none; white-space:nowrap; transform:translate(-50%, calc(-100% - 10px)); display:none}
+.cal-detail{margin-top:18px; border-top:1px solid var(--line); padding-top:18px}
+.cal-dhead{display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 20px; margin-bottom:12px}
+.cal-dhead h4{margin:0; font:600 18px var(--text)}
+.cal-dhead span{color:var(--muted); font-size:14px}
+.m-only{display:none}
+
 /* рейтинги */
 .rank{--cols:1fr; font-size:15px}
 .rh, .rr{display:grid; grid-template-columns:26px 30px minmax(0,1fr) var(--cols); gap:0 12px; align-items:center}
@@ -592,6 +704,7 @@ img.ava{object-fit:cover; background:var(--track)}
 footer{color:var(--muted); font-size:13px; padding:48px 0 64px; text-align:center}
 
 @media (max-width:860px){
+  .cal{--cs:12px}
   .grid{grid-template-columns:minmax(0,1fr)}
   .tiles{grid-template-columns:repeat(2, minmax(0,1fr))}
   .facts{grid-template-columns:repeat(2, minmax(0,1fr))}
@@ -599,6 +712,9 @@ footer{color:var(--muted); font-size:13px; padding:48px 0 64px; text-align:cente
   .top .wrap{justify-content:space-between}
 }
 @media (max-width:560px){
+  .cal{--cs:11px}
+  .m-only{display:inline}
+  .cal-sum b{font-size:18px}
   .heat i{aspect-ratio:1}
   .wrap{padding:0 16px}
   .card{padding:18px 16px 14px; border-radius:16px}
@@ -774,6 +890,171 @@ function stickerGrid(list, emptyText){
     h("div", {class:"cnt"}, fmt(s.n), " ", h("small", {}, pl(s.n, "раз", "раза", "раз"))))));
 }
 
+/* ——— календарь активности по дням */
+const CAL_METRICS = [
+  {k:0, t:"Отправлено", f:["сообщение","сообщения","сообщений"], what:"отправлено", c:"#2f45e8"},
+  {k:1, t:"Получено в личке", f:["сообщение","сообщения","сообщений"], what:"получено в личке", c:"#0f9f74"},
+  {k:3, t:"Реакции тебе", f:["реакция","реакции","реакций"], what:"реакций на твои сообщения", c:"#ec4e3d"},
+  {k:2, t:"Звонки", f:["минута","минуты","минут"], what:"минут в звонках", c:"#1b98d8"},
+];
+const WD_SHORT = ["пн","вт","ср","чт","пт","сб","вс"];
+const isoDay = t => new Date(t).toISOString().slice(0, 10);
+const todayIso = () => isoDay(Date.now() + DATA.tz * 3600e3);
+function dayRu(d, withYear){
+  const t = new Date(d + "T00:00:00Z");
+  return `${t.getUTCDate()} ${MONTHS_G[t.getUTCMonth()]}${withYear ? " " + t.getUTCFullYear() : ""}, ${WD_SHORT[(t.getUTCDay() + 6) % 7]}`;
+}
+
+function calendarCard(Y){
+  const DD = DATA.daily;
+  if (!DD || !Object.keys(DD.days).length) return null;
+  const allYears = [...new Set(Object.keys(DD.days).map(d => +d.slice(0, 4)))].sort((a, b) => a - b);
+  const years = Y ? [Y] : allYears;
+  const inPeriod = d => years.includes(+d.slice(0, 4));
+  let metric = 0, selected = null;
+
+  const root = h("div", {class:"cal"});
+  const tabs = h("div", {class:"seg", role:"group", "aria-label":"Что показывать в календаре"});
+  const sum = h("div", {class:"cal-sum"});
+  const wrap = h("div", {class:"cal-wrap"});
+  const legend = h("div", {class:"cal-legend", "aria-hidden":"true"});
+  const top = h("div", {class:"chips cal-top", role:"group", "aria-label":"Самые активные дни"});
+  const detail = h("div", {class:"cal-detail", "aria-live":"polite"});
+  document.querySelectorAll(".cal-tip").forEach(x => x.remove());  // от прошлого периода
+  const tip = h("div", {class:"cal-tip", role:"tooltip"});
+  document.body.append(tip);
+  CAL_METRICS.forEach(m => tabs.append(h("button", {type:"button", "data-m":m.k, "aria-pressed":String(m.k === 0)}, m.t)));
+  root.append(tabs, sum, wrap, h("div", {class:"cal-foot"}, legend, h("span", {class:"muted", style:"font-size:13px"}, "Нажми на день, чтобы увидеть, где ты писал")), top, detail);
+
+  const val = d => { const v = DD.days[d]; return v ? v[metric] : 0; };
+  const label = (n) => W(n, ...CAL_METRICS.find(x => x.k === metric).f);
+
+  function levels(){
+    const nz = Object.keys(DD.days).filter(inPeriod).map(val).filter(v => v > 0).sort((a, b) => a - b);
+    if (!nz.length) return () => 0;
+    const q = p => nz[Math.min(nz.length - 1, Math.floor(nz.length * p))];
+    const t1 = q(.25), t2 = q(.5), t3 = q(.8);
+    return v => v <= 0 ? 0 : v <= t1 ? 1 : v <= t2 ? 2 : v <= t3 ? 3 : 4;
+  }
+
+  function yearGrid(y, lvl){
+    const start = Date.UTC(y, 0, 1), end = Date.UTC(y + 1, 0, 1);
+    const offset = (new Date(start).getUTCDay() + 6) % 7, today = todayIso();
+    const grid = h("div", {class:"cal-grid"});
+    for (let i = 0; i < offset; i++) grid.append(h("i", {class:"pad"}));
+    const months = h("div", {class:"cal-months", "aria-hidden":"true"});
+    for (let t = start, i = 0; t < end; t += 864e5, i++){
+      const d = isoDay(t), v = val(d), col = Math.floor((offset + i) / 7);
+      if (d.endsWith("-01")) months.append(h("span", {style:`left:calc(${col} * (var(--cs) + 3px))`}, MONTHS[+d.slice(5, 7) - 1]));
+      grid.append(h("i", {"data-d":d, class:`${d > today ? "fut" : "l" + lvl(v)}${d === selected ? " sel" : ""}`}));
+    }
+    const wd = h("div", {class:"cal-wd", "aria-hidden":"true"}, WD_SHORT.map((w, i) => h("span", {}, i % 2 === 0 ? w : "")));
+    return h("div", {class:"cal-year"}, Y ? null : h("div", {class:"cal-ylab"}, y), wd, h("div", {}, months, grid));
+  }
+
+  function draw(){
+    const m = CAL_METRICS.find(x => x.k === metric);
+    root.style.setProperty("--cal", m.c);
+    root.style.setProperty("--acc", m.c);
+    tabs.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.m === metric)));
+    const lvl = levels();
+    wrap.replaceChildren(...years.map(y => yearGrid(y, lvl)));
+    legend.replaceChildren("меньше", ...[0, 1, 2, 3, 4].map(l => h("i", {style: l ? `background:color-mix(in srgb, ${m.c} ${[0, 28, 52, 76, 100][l]}%, var(--track))` : "background:var(--track)"})), "больше");
+
+    const days = Object.keys(DD.days).filter(inPeriod).filter(d => val(d) > 0);
+    const total = days.reduce((s, d) => s + val(d), 0);
+    const best = days.reduce((a, d) => !a || val(d) > val(a) ? d : a, null);
+    const end = Y && Y < new Date().getFullYear() ? `${Y}-12-31` : todayIso();
+    let last30 = 0;
+    for (let t = Date.parse(end + "T00:00:00Z"), i = 0; i < 30; i++, t -= 864e5) last30 += val(isoDay(t));
+    sum.replaceChildren(
+      h("div", {}, h("b", {}, fmt(total)), h("span", {}, `${m.what} ${Y ? "за " + Y : "за всё время"}`)),
+      h("div", {}, h("b", {}, fmt(days.length)), h("span", {}, pl(days.length, "активный день", "активных дня", "активных дней"))),
+      h("div", {}, h("b", {}, fmt(Math.round(total / Math.max(1, days.length)))), h("span", {}, "в среднем за активный день")),
+      h("div", {}, h("b", {}, fmt(Math.round(last30 / 30))), h("span", {}, `в день за последние 30 дней${Y && Y < new Date().getFullYear() ? " года" : ""}`)),
+      best ? h("div", {}, h("b", {}, fmt(val(best))), h("span", {}, `рекорд — ${dayRu(best, !Y)}`)) : null);
+
+    const topDays = days.sort((a, b) => val(b) - val(a)).slice(0, 10);
+    top.replaceChildren(h("span", {class:"muted", style:"font-size:13px; align-self:center"}, "Топ дней:"),
+      ...topDays.map(d => h("button", {type:"button", class:"chip", "data-d":d, "aria-pressed":String(d === selected)}, `${dayRu(d, !Y).split(",")[0]} — ${fmt(val(d))}`)));
+    if (!selected || !inPeriod(selected)) select(topDays[0] || null, true); else select(selected, true);
+  }
+
+  function select(d, quiet){
+    selected = d;
+    wrap.querySelectorAll("i.sel").forEach(x => x.classList.remove("sel"));
+    if (d){ const c = wrap.querySelector(`i[data-d="${d}"]`); if (c) c.classList.add("sel"); }
+    top.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.d === d)));
+    showDetail(d);
+  }
+
+  function showDetail(d){
+    if (!d){ detail.replaceChildren(h("div", {class:"empty"}, "За этот период данных нет.")); return; }
+    const v = DD.days[d] || [0, 0, 0, 0];
+    const all = (DD.per[d] || []).map(([i, s, r, x, c]) => ({id:DD.chats[i][0], name:DD.chats[i][1], s, r, x, c, t:s + r}));
+    const by = {0:p => p.s, 1:p => p.r, 2:p => p.c, 3:p => p.x}[metric];
+    const rows = all.filter(p => by(p) > 0).sort((a, b) => by(b) - by(a) || b.t - a.t);
+    const col = (t, v, f, k) => ({t, v, f, main:k === metric, sec:k !== metric, dim:k !== metric && k !== -1});
+    const m = CAL_METRICS.find(x => x.k === metric);
+    detail.replaceChildren(
+      h("div", {class:"cal-dhead"}, h("h4", {}, dayRu(d, true)),
+        h("span", {}, `отправил ${W(v[0], "сообщение", "сообщения", "сообщений")}`),
+        h("span", {}, `получил в личке ${fmt(v[1])}`),
+        v[2] ? h("span", {}, `звонки ${hrs(v[2])}`) : null,
+        v[3] ? h("span", {}, `реакций тебе ${fmt(v[3])}`) : null),
+      metric === 3 ? reactorsOfDay(d) : rank(rows, {head:`Чаты по показателю «${m.t.toLowerCase()}»`, cols:[
+        {t:"Сообщений", v:p => p.t, sec:true, dim:true},
+        col("Отправил", p => p.s, fmt, 0), col("Получил", p => p.r, fmt, 1),
+        col("Реакции", p => p.x, fmt, 3), col("Звонки", p => p.c, x => x ? dur(x) : "—", 2)],
+        empty:`В этот день по показателю «${m.t.toLowerCase()}» ничего нет.`}));
+  }
+
+  function reactorsOfDay(d){
+    const ent = i => ({id:DD.chats[i][0], name:DD.chats[i][1]});
+    const list = (DD.rx[d] || []).map(([pi, n, cs, emo]) => {
+      const p = ent(pi);
+      const where = cs.map(([ci, k]) => {
+        const c = ent(ci);
+        return `${c.id === p.id ? "в личке" : "в «" + c.name + "»"} — ${fmt(k)}`;
+      }).join(", ");
+      return {...p, n, where, emo};
+    });
+    const unknown = DD.rx_unknown[d] || 0;
+    const emos = emo => h("span", {}, emo.slice(0, 3).map(([e, k]) => h("span", {title:fmt(k)}, emoNode(e, "emo-in"))));
+    return h("div", {},
+      h("p", {class:"d", style:"margin-top:0"}, "Кто поставил реакции на твои сообщения, отправленные в этот день, и в каких чатах."),
+      rank(list, {head:"Человек", sub:p => h("span", {}, p.where, h("span", {class:"m-only"}, " ", emos(p.emo))), cols:[
+        {t:"Реакций", v:p => p.n, main:true},
+        {t:"Какие", v:p => p.emo, f:emos, w:"88px", sec:true}],
+        empty: unknown ? "Авторов реакций в этот день Telegram не показал." : "В этот день реакций на твои сообщения не было."}),
+      unknown ? h("p", {class:"d", style:"margin-top:10px"}, `Ещё ${W(unknown, "реакция", "реакции", "реакций")} — авторов Telegram не показывает (так бывает в больших группах и каналах).`) : null);
+  }
+
+  tabs.addEventListener("click", e => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    metric = +b.dataset.m;
+    if (selected && !val(selected)) selected = null;  // в этот день по новому показателю пусто — откроем лучший день
+    draw();
+  });
+  top.addEventListener("click", e => { const b = e.target.closest("button[data-d]"); if (b) select(b.dataset.d); });
+  wrap.addEventListener("click", e => { const c = e.target.closest("i[data-d]"); if (c && !c.classList.contains("fut")) select(c.dataset.d); });
+  wrap.addEventListener("mouseover", e => {
+    const c = e.target.closest("i[data-d]");
+    if (!c || c.classList.contains("fut")){ tip.style.display = "none"; return; }
+    const r = c.getBoundingClientRect(), d = c.dataset.d;
+    tip.textContent = `${dayRu(d, true)}: ${label(val(d))}`;
+    tip.style.left = `${r.left + r.width / 2}px`; tip.style.top = `${r.top}px`; tip.style.display = "block";
+  });
+  wrap.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  wrap.addEventListener("scroll", () => { tip.style.display = "none"; });
+  window.onscroll = () => { tip.style.display = "none"; };
+  draw();
+  requestAnimationFrame(() => { wrap.scrollLeft = wrap.scrollWidth; });
+
+  return card(Y ? `Каждый день ${Y} года` : "Каждый день", "Чем ярче клетка, тем больше было в этот день. Шкала считается по твоим же дням, так что видны и тихие, и очень активные периоды.", root, true);
+}
+
 function render(key){
   anims.forEach(a => a.destroy()); anims = [];
   const D = DATA.periods[key], M = D.main, Y = D.year;
@@ -864,6 +1145,7 @@ function render(key){
      tile(`${fmt(M.night_pct)}%`, null, "сообщений с полуночи до пяти утра"),
      tile(fmt(Math.round(sent / Math.max(1, M.active_days))), null, "сообщений в среднем за активный день")],
     [
+      calendarCard(Y),
       card(Y ? "По месяцам" : "По годам", `Твои отправленные сообщения. Под столбиками — с кем ты больше всего переписывался в личке в это время.`,
         columns(tl, {label: Y ? "Сообщения по месяцам" : "Сообщения по годам", who:true}), true),
       card("Неделя и часы", "Каждая клетка — час в конкретный день недели. Чем темнее, тем больше ты писал.",
@@ -1079,6 +1361,7 @@ def embed_avatars(ids, folder):
 async def download_media(stickers, people, args, customs=()):
     try:
         from telethon import TelegramClient
+        from telethon import errors as TT_errors
     except ImportError:
         sys.exit("Для --media нужен telethon: pip install telethon")
     os.makedirs(args.stickers_dir, exist_ok=True)
@@ -1111,21 +1394,46 @@ async def download_media(stickers, people, args, customs=()):
             print(f"\rСтикеры: {i}/{len(todo)}", end="", flush=True)
         if todo:
             print(f"\nСкачано стикеров: {ok} из {len(todo)}")
-        got = 0
+        from telethon.tl import types as TT
+        db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+
+        async def via_message(pid):
+            """Человека из большой группы Telegram отдаёт только со ссылкой на его сообщение."""
+            for cid, mid in db.execute("SELECT chat_id, id FROM messages WHERE from_id=? AND chat_id<0 "
+                                       "ORDER BY date DESC LIMIT 3", (pid,)):
+                try:
+                    chat = await client.get_input_entity(cid)
+                    return TT.InputPeerUserFromMessage(peer=chat, msg_id=mid, user_id=pid)
+                except Exception:
+                    continue
+            return None
+
+        got, skipped = 0, 0
         for i, pid in enumerate(faces, 1):
             path = avatar_file(args.avatars_dir, pid, "jpg")
             try:
-                ent = await client.get_input_entity(pid)
-                res = await client.download_profile_photo(ent, file=path, download_big=False)
-                if res:
-                    got += 1
-                else:  # фото нет — запомним, чтобы не спрашивать снова
-                    open(avatar_file(args.avatars_dir, pid, "none"), "w").close()
+                try:
+                    ent = await client.get_input_entity(pid)
+                except ValueError:
+                    ent = await via_message(pid) if pid > 0 else None
+                if ent is None:  # ни переписки, ни сообщений в общих группах — фото не получить
+                    skipped += 1
+                else:
+                    res = await client.download_profile_photo(ent, file=path, download_big=False)
+                    if res:
+                        got += 1
+                    else:  # фото нет — запомним, чтобы не спрашивать снова
+                        open(avatar_file(args.avatars_dir, pid, "none"), "w").close()
+            except (TT_errors.ChannelPrivateError, TT_errors.UserIdInvalidError, ValueError):
+                open(avatar_file(args.avatars_dir, pid, "none"), "w").close()
+                skipped += 1
             except Exception as e:
                 print(f"\n  аватарка {pid}: не скачалась ({type(e).__name__})")
             print(f"\rАватарки: {i}/{len(faces)}", end="", flush=True)
+        db.close()
         if faces:
-            print(f"\nСкачано аватарок: {got} из {len(faces)}")
+            print(f"\nСкачано аватарок: {got} из {len(faces)}"
+                  + (f"; ещё {skipped} Telegram не отдаёт (закрытые каналы и люди без общих сообщений)" if skipped else ""))
         if cust:
             from telethon import functions
             from telethon.tl import types as TT
@@ -1190,8 +1498,10 @@ def build(args):
         for st in d["stickers"] + d["stickers_in"]:
             if st.get("doc"):
                 need.setdefault(st["doc"], st)
-    people = {R.me} | collect_ids(periods)
-    customs = collect_custom(periods)
+    print("Считаю календарь активности…")
+    daily = R.daily()
+    people = {R.me} | collect_ids(periods) | {pid for pid, _ in daily["chats"]}
+    customs = collect_custom({"periods": periods, "rx": daily["rx"]})
     if args.media and os.path.exists(args.session + ".session"):
         try:
             asyncio.run(download_media(list(need.values()), people, args, customs))
@@ -1200,7 +1510,7 @@ def build(args):
     files = embed_stickers(need, args.stickers_dir)
     avatars = embed_avatars(people, args.avatars_dir)
     custom = embed_custom(customs, args.custom_dir)
-    data = dict(periods=periods, order=list(periods), me_id=R.me, me_name=R.me_name, tz=args.tz,
+    data = dict(periods=periods, order=list(periods), me_id=R.me, me_name=R.me_name, tz=args.tz, daily=daily,
                 sticker_files=files, avatars=avatars, custom=custom, generated=dt.datetime.now().strftime("%d.%m.%Y %H:%M"))
     blob = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
     with open(args.out, "w", encoding="utf-8") as f:

@@ -13,6 +13,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import re
 import os
 import sqlite3
 import sys
@@ -1078,7 +1079,26 @@ def setup_logging(log_path, verbose=False):
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.addHandler(fh)
     root.addHandler(sh)
-    logging.getLogger("telethon").setLevel(logging.WARNING)
+    # из логов Telethon показываем только паузы, которые просит Telegram, иначе кажется, что всё зависло
+    tl = logging.getLogger("telethon")
+    tl.setLevel(logging.INFO)
+
+    class FloodOnly(logging.Filter):
+        def filter(self, record):
+            if not record.name.startswith("telethon"):
+                return True
+            if record.levelno >= logging.WARNING or getattr(record, "tg_flood", False):
+                return True
+            text = record.getMessage()
+            if "flood wait" not in text:
+                return False
+            m = re.search(r"for (\d+)s \(.*?\) on (\w+)", text)
+            if m:
+                record.msg, record.args = "Telegram просит паузу %s (лимит на %s), жду…", (fmt_dur(int(m.group(1))), m.group(2))
+            record.tg_flood = True
+            return True
+    for h in (fh, sh):
+        h.addFilter(FloodOnly())
 
 
 def run_sync(args):

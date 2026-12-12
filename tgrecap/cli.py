@@ -108,7 +108,7 @@ def main(argv=None):
     p.add_argument("--channel-years", type=int, default=5)
     p.add_argument("--comment-posts", type=int, default=500,
                    help="сколько последних постов канала просматривать в поиске твоих комментариев")
-    p.add_argument("--refresh-days", type=int, default=60,
+    p.add_argument("--refresh-days", type=int, default=14,
                    help="за сколько дней обновлять реакции на твои сообщения")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--version", action="version", version=__version__)
