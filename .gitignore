@@ -1,0 +1,22 @@
+# сессия Telegram = полный доступ к аккаунту, никогда не коммитить
+*.session
+*.session-journal
+# личные данные
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
+wrapped*.html
+stickers/
+avatars/
+custom_emoji/
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.spec
+.DS_Store
