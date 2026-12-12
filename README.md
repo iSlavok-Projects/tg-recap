@@ -11,7 +11,7 @@
 
 ### Готовая программа
 
-Скачай файл для своей системы в [Releases](https://github.com/iSlavok/tg-recap/releases).
+Скачай файл для своей системы в [Releases](https://github.com/iSlavok-Projects/tg-recap/releases).
 
 - **Windows:** запусти `tg-recap-windows.exe`. Если SmartScreen предупредит о неизвестном
   издателе — «Подробнее» → «Выполнить в любом случае».
@@ -29,14 +29,14 @@
 Нужен Python 3.10+.
 
 ```bash
-pipx install git+https://github.com/iSlavok/tg-recap.git
+pipx install git+https://github.com/iSlavok-Projects/tg-recap.git
 tg-recap
 ```
 
 или без установки:
 
 ```bash
-git clone https://github.com/iSlavok/tg-recap.git && cd tg-recap
+git clone https://github.com/iSlavok-Projects/tg-recap.git && cd tg-recap
 pip install -r requirements.txt
 python tg_recap.py
 ```
